@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Authenticated clients (`BasicAuth`, `BearerAuth`, `DigestAuth`) now follow
+  cross-origin redirects for bodyless `GET` and `HEAD` requests (such as WebDAV
+  frontends redirecting downloads to presigned object storage URLs), while
+  stripping sensitive and origin-scoped headers (`Authorization`, `Cookie`,
+  `Proxy-Authorization`, `If`, `Lock-Token`, `Destination`, `Host`) and keeping
+  non-safe methods blocked across origins.
+
+### Security
+
+- Cross-origin redirects now reject `https` to `http` downgrades, non-HTTP(S)
+  or hostless targets, targets injecting `userInfo`, and `GET`/`HEAD` requests
+  carrying a body.
+- `401` responses from cross-origin redirect targets no longer trigger Digest
+  retries or overwrite `client.auth`, and `client.auth.authorize` is skipped on
+  cross-origin hops.
+
 ## [3.0.0]
 
 ### Security

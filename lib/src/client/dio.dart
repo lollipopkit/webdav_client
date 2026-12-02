@@ -66,6 +66,10 @@ class _WdDio with DioMixin {
       optionsHandler(options);
     }
 
+    if (stripSensitiveRedirectHeaders) {
+      _dropHeaders(options, _sensitiveRedirectHeaders);
+    }
+
     final headers = options.headers;
     if (headers != null) {
       final hasIfHeader = headers.entries.any(
@@ -93,17 +97,16 @@ class _WdDio with DioMixin {
     final uri = Uri.parse(client.absoluteUrl(path));
 
     // authorization
-    final requestTarget = _requestTarget(uri);
-    final authStr = client.auth.authorize(
-      method,
-      requestTarget,
-      body: _digestBody(data),
-    );
-    if (authStr != null) {
-      options.headers?['authorization'] = authStr;
-    }
-    if (stripSensitiveRedirectHeaders) {
-      _dropHeaders(options, _sensitiveRedirectHeaders);
+    if (!stripSensitiveRedirectHeaders) {
+      final requestTarget = _requestTarget(uri);
+      final authStr = client.auth.authorize(
+        method,
+        requestTarget,
+        body: _digestBody(data),
+      );
+      if (authStr != null) {
+        options.headers?['authorization'] = authStr;
+      }
     }
     final resp = await requestUri<T>(
       uri,
@@ -116,6 +119,11 @@ class _WdDio with DioMixin {
 
     if (resp.statusCode == 401) {
       await _drainResponseData(resp.data);
+      // Do not answer auth challenges from a cross-origin redirect target or
+      // overwrite the origin client's Digest state with a third-party nonce.
+      if (stripSensitiveRedirectHeaders) {
+        throw WebdavException.fromResponse(resp);
+      }
       final w3AHeaders = resp.headers[Headers.wwwAuthenticateHeader];
 
       if (w3AHeaders != null && w3AHeaders.isNotEmpty) {
@@ -236,6 +244,7 @@ class _WdDio with DioMixin {
           redirectUri,
           resp.statusCode,
           method,
+          hasBody: data != null,
         )) {
           return resp;
         }
@@ -251,7 +260,8 @@ class _WdDio with DioMixin {
           );
         }
         // RFC 9110 §15.4.4: 303 turns everything but HEAD into a bodyless GET.
-        final seeOther = resp.statusCode == 303 && method != 'HEAD';
+        final seeOther =
+            resp.statusCode == 303 && method.toUpperCase() != 'HEAD';
         return req(
           seeOther ? 'GET' : method,
           redirectPath,
@@ -296,21 +306,16 @@ class _WdDio with DioMixin {
     Uri sourceUri,
     Uri targetUri,
     int? statusCode,
-    String method,
-  ) {
-    if (!_isRedirectStatus(statusCode)) {
-      return false;
-    }
-    if (sameOrigin(sourceUri, targetUri)) {
-      return true;
-    }
-    return client.auth is NoAuth && _isSafeRedirectMethod(method);
-  }
-
-  bool _isSafeRedirectMethod(String method) {
-    final normalized = method.toUpperCase();
-    return normalized == 'GET' || normalized == 'HEAD';
-  }
+    String method, {
+    bool hasBody = false,
+  }) =>
+      canFollowRedirect(
+        sourceUri,
+        targetUri,
+        statusCode,
+        method,
+        hasBody: hasBody,
+      );
 
   /// Keep [names] (lowercase) off the request, including client-wide ones
   /// that dio merges in after [options]; the interceptor removes those.
@@ -354,13 +359,7 @@ class _WdDio with DioMixin {
   }
 
   /// Return true for redirect statuses commonly emitted by WebDAV frontends.
-  bool _isRedirectStatus(int? statusCode) {
-    return statusCode == 301 ||
-        statusCode == 302 ||
-        statusCode == 303 ||
-        statusCode == 307 ||
-        statusCode == 308;
-  }
+  bool _isRedirectStatus(int? statusCode) => isRedirectStatus(statusCode);
 
   /// Extract the request-target string (`path?query`) used by auth schemes.
   String _requestTarget(Uri uri) {
@@ -1111,6 +1110,10 @@ const _sensitiveRedirectHeaders = <String>{
   'authorization',
   'cookie',
   'proxy-authorization',
+  'if',
+  'lock-token',
+  'destination',
+  'host',
 };
 
 bool _isSuccessfulReadStatus(int? statusCode) =>

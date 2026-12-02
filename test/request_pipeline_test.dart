@@ -71,10 +71,337 @@ void main() {
           .read('/f', headers: {'Cookie': 'sid=secret'});
       expect(cookies, {'/x': null, '/y': null});
     });
+
+    test('BasicAuth follows cross-origin GET without forwarding credentials',
+        () async {
+      final originAuths = <String?>[];
+      final targetCalls = <Map<String, String?>>[];
+      String? targetQuery;
+      final target = await _serve((request) async {
+        targetCalls.add({
+          'authorization': request.headers.value('authorization'),
+          'cookie': request.headers.value('cookie'),
+          'proxy-authorization': request.headers.value('proxy-authorization'),
+          'if': request.headers.value('if'),
+          'lock-token': request.headers.value('lock-token'),
+          'destination': request.headers.value('destination'),
+          'cache-control': request.headers.value('cache-control'),
+          'pragma': request.headers.value('pragma'),
+          'host': request.headers.value('host'),
+          'x-trace': request.headers.value('x-trace'),
+          'range': request.headers.value('range'),
+        });
+        targetQuery = request.uri.query;
+        request.response.add(utf8.encode('from-s3'));
+        await request.response.close();
+      });
+      const presignedQuery =
+          'X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F2026&sig=a%2Bb%3Dc';
+      final origin = await _serve((request) async {
+        originAuths.add(request.headers.value('authorization'));
+        request.response
+          ..statusCode = HttpStatus.found
+          ..headers.set('Location', '${_url(target)}/obj?$presignedQuery');
+        await request.response.close();
+      });
+
+      final client = WebdavClient.basicAuth(
+        url: '${_url(origin)}/dav',
+        user: 'u',
+        pwd: 'p',
+      )..setHeaders({
+          'COOKIE': 'sid=secret',
+          'PROXY-AUTHORIZATION': 'Basic proxy',
+          'Host': 'origin.internal',
+        });
+
+      final extraHeaders = {
+        'AUTHORIZATION': 'Bearer override',
+        'If': '(<opaquelocktoken:secret>)',
+        'Lock-Token': '<opaquelocktoken:secret>',
+        'Destination': 'https://origin.internal/secret',
+        'X-Trace': 'keep',
+        'Range': 'bytes=0-6',
+      };
+
+      final bytes = await client.read('/f', headers: extraHeaders);
+      expect(utf8.decode(bytes), 'from-s3');
+      expect(targetQuery, presignedQuery);
+
+      final dir = await Directory.systemTemp.createTemp('cross_origin_file_');
+      addTearDown(() => dir.delete(recursive: true));
+      final outPath = '${dir.path}/out.bin';
+      await client.readFile('/f', outPath, headers: extraHeaders);
+      expect(await File(outPath).readAsString(), 'from-s3');
+
+      final streamResp = await client.readStream('/f', headers: extraHeaders);
+      expect(await utf8.decoder.bind(streamResp.data!.stream).join(), 'from-s3');
+
+      final headResp = await client.head('/f', headers: extraHeaders);
+      expect(headResp.statusCode, HttpStatus.ok);
+
+      expect(originAuths, hasLength(4));
+      for (final auth in originAuths) {
+        expect(auth, startsWith('Basic '));
+      }
+      expect(targetCalls, hasLength(4));
+      for (final call in targetCalls) {
+        expect(call['authorization'], isNull);
+        expect(call['cookie'], isNull);
+        expect(call['proxy-authorization'], isNull);
+        expect(call['if'], isNull);
+        expect(call['lock-token'], isNull);
+        expect(call['destination'], isNull);
+        expect(call['cache-control'], isNull);
+        expect(call['pragma'], isNull);
+        expect(call['host'], '127.0.0.1:${target.port}');
+        expect(call['x-trace'], 'keep');
+        expect(call['range'], 'bytes=0-6');
+      }
+
+      // PathMode.legacy with base path also preserves presigned query verbatim.
+      final legacyClient = WebdavClient.basicAuth(
+        url: '${_url(origin)}/dav',
+        user: 'u',
+        pwd: 'p',
+        options: const WebdavOptions(pathMode: PathMode.legacy),
+      );
+      targetQuery = null;
+      expect(utf8.decode(await legacyClient.read('/f')), 'from-s3');
+      expect(targetQuery, presignedQuery);
+    });
+
+    test('BearerAuth follows cross-origin GET without forwarding token',
+        () async {
+      String? originAuth;
+      String? targetAuth;
+      final target = await _serve((request) async {
+        targetAuth = request.headers.value('authorization');
+        request.response.write('ok');
+        await request.response.close();
+      });
+      final origin = await _serve((request) async {
+        originAuth = request.headers.value('authorization');
+        request.response
+          ..statusCode = HttpStatus.found
+          ..headers.set('Location', '${_url(target)}/obj');
+        await request.response.close();
+      });
+
+      final client =
+          WebdavClient.bearerToken(url: _url(origin), token: 'secret-token');
+      final bytes = await client.read('/f');
+      expect(utf8.decode(bytes), 'ok');
+      expect(originAuth, 'Bearer secret-token');
+      expect(targetAuth, isNull);
+    });
+
+    test(
+        'DigestAuth follows cross-origin GET without forwarding or advancing nc',
+        () async {
+      final originAuths = <String?>[];
+      final targetAuths = <String?>[];
+      final target = await _serve((request) async {
+        targetAuths.add(request.headers.value('authorization'));
+        request.response.write('digest-ok');
+        await request.response.close();
+      });
+      final origin = await _serve((request) async {
+        final auth = request.headers.value('authorization');
+        originAuths.add(auth);
+        if (auth == null) {
+          request.response
+            ..statusCode = HttpStatus.unauthorized
+            ..headers.set(
+              'WWW-Authenticate',
+              'Digest realm="r", nonce="n1", qop="auth"',
+            );
+        } else if (request.uri.path == '/f') {
+          request.response
+            ..statusCode = HttpStatus.found
+            ..headers.set('Location', '${_url(target)}/obj');
+        } else {
+          request.response.write('origin-ok');
+        }
+        await request.response.close();
+      });
+
+      final digestAuth =
+          DigestAuth(user: 'u', pwd: 'p', digestParts: DigestParts(null));
+      final client = WebdavClient(url: _url(origin), auth: digestAuth);
+
+      final bytes = await client.read('/f');
+      expect(utf8.decode(bytes), 'digest-ok');
+      expect(targetAuths, [null]);
+      expect((client.auth as DigestAuth).digestParts.uri, '/f');
+
+      // A follow-up request to origin must see nc=00000002 (not 00000003),
+      // proving authorize() was skipped on the cross-origin hop.
+      final second = await client.read('/g');
+      expect(utf8.decode(second), 'origin-ok');
+      expect(originAuths, hasLength(3));
+      expect(originAuths[0], isNull);
+      expect(_digestParams(originAuths[1]!)['nc'], '00000001');
+      expect(_digestParams(originAuths[2]!)['nc'], '00000002');
+    });
+
+    test('does not restore credentials when redirected back to origin',
+        () async {
+      final originAuths = <String, String?>{};
+      late HttpServer origin;
+      final target = await _serve((request) async {
+        request.response
+          ..statusCode = HttpStatus.found
+          ..headers.set('Location', '${_url(origin)}/final');
+        await request.response.close();
+      });
+      origin = await _serve((request) async {
+        originAuths[request.uri.path] = request.headers.value('authorization');
+        if (request.uri.path == '/start') {
+          request.response
+            ..statusCode = HttpStatus.found
+            ..headers.set('Location', '${_url(target)}/hop');
+        } else {
+          request.response.write('done');
+        }
+        await request.response.close();
+      });
+
+      final client =
+          WebdavClient.basicAuth(url: _url(origin), user: 'u', pwd: 'p');
+      final bytes = await client.read('/start');
+      expect(utf8.decode(bytes), 'done');
+      expect(originAuths['/start'], startsWith('Basic '));
+      expect(originAuths['/final'], isNull);
+    });
+
+    test('401 Digest challenge on cross-origin target does not mutate auth',
+        () async {
+      var targetHits = 0;
+      final target = await _serve((request) async {
+        targetHits++;
+        request.response
+          ..statusCode = HttpStatus.unauthorized
+          ..headers.set(
+            'WWW-Authenticate',
+            'Digest realm="evil", nonce="evil-nonce", qop="auth"',
+          )
+          ..write('expired presigned url');
+        await request.response.close();
+      });
+      final origin = await _serve((request) async {
+        request.response
+          ..statusCode = HttpStatus.found
+          ..headers.set('Location', '${_url(target)}/obj')
+          ..write('redirect body');
+        await request.response.close();
+      });
+
+      final originalAuth = DigestAuth(
+        user: 'u',
+        pwd: 'p',
+        digestParts: DigestParts('realm="origin", nonce="origin-nonce"'),
+      );
+      final client = WebdavClient(url: _url(origin), auth: originalAuth);
+
+      await expectLater(
+        client.read('/f'),
+        throwsA(
+          isA<WebdavException>().having((e) => e.statusCode, 'status', 401),
+        ),
+      );
+      expect(targetHits, 1);
+      expect(client.auth, same(originalAuth));
+      expect(originalAuth.digestParts.parts['nonce'], 'origin-nonce');
+      expect(originalAuth.digestParts.uri, '/f');
+
+      // Streamed readFile also drains 302 and 401 bodies and creates no file.
+      final dir = await Directory.systemTemp.createTemp('cross_origin_401_');
+      addTearDown(() => dir.delete(recursive: true));
+      final outPath = '${dir.path}/never.bin';
+      await expectLater(
+        client.readFile('/f', outPath),
+        throwsA(
+          isA<WebdavException>().having((e) => e.statusCode, 'status', 401),
+        ),
+      );
+      expect(targetHits, 2);
+      expect(File(outPath).existsSync(), isFalse);
+      expect(client.auth, same(originalAuth));
+    });
+
+    test('rejects cross-origin redirect with userInfo or request body',
+        () async {
+      var targetHits = 0;
+      final target = await _serve((request) async {
+        targetHits++;
+        await request.response.close();
+      });
+      final origin = await _serve((request) async {
+        await request.drain<void>();
+        final loc = request.uri.path == '/userinfo'
+            ? 'http://injected:secret@127.0.0.1:${target.port}/obj'
+            : '${_url(target)}/obj';
+        request.response
+          ..statusCode = HttpStatus.found
+          ..headers.set('Location', loc);
+        await request.response.close();
+      });
+
+      final client =
+          WebdavClient.basicAuth(url: _url(origin), user: 'u', pwd: 'p');
+
+      final userInfoResp =
+          await client.request<String>('GET', target: '/userinfo');
+      expect(userInfoResp.statusCode, HttpStatus.found);
+
+      final bodyResp = await client.request<String>(
+        'GET',
+        target: '/with-body',
+        data: 'secret-body',
+      );
+      expect(bodyResp.statusCode, HttpStatus.found);
+      expect(targetHits, 0);
+    });
+
+    test('cross-origin 303 on GET strips both entity and sensitive headers',
+        () async {
+      final seen = <String, String?>{};
+      final target = await _serve((request) async {
+        seen['authorization'] = request.headers.value('authorization');
+        seen['cookie'] = request.headers.value('cookie');
+        seen['content-type'] = request.headers.value('content-type');
+        seen['content-language'] = request.headers.value('content-language');
+        request.response.write('ok');
+        await request.response.close();
+      });
+      final origin = await _serve((request) async {
+        request.response
+          ..statusCode = HttpStatus.seeOther
+          ..headers.set('Location', '${_url(target)}/obj');
+        await request.response.close();
+      });
+
+      final client =
+          WebdavClient.basicAuth(url: _url(origin), user: 'u', pwd: 'p')
+            ..setHeaders({
+              'Cookie': 'sid=secret',
+              'Content-Type': 'text/plain',
+              'Content-Language': 'en',
+            });
+      expect(utf8.decode(await client.read('/f')), 'ok');
+      expect(seen, {
+        'authorization': null,
+        'cookie': null,
+        'content-type': null,
+        'content-language': null,
+      });
+    });
   });
 
   test('a redirect that is not followed keeps its body', () async {
     final server = await _serve((request) async {
+      await request.drain<void>();
       request.response
         ..statusCode = HttpStatus.found
         ..headers.set('Location', 'http://example.invalid/x')
@@ -87,8 +414,9 @@ void main() {
       user: 'u',
       pwd: 'p',
     ).request<ResponseBody>(
-      'GET',
+      'PUT',
       target: '/f',
+      data: 'payload',
       configure: (options) => options.responseType = ResponseType.stream,
     );
     expect(resp.statusCode, HttpStatus.found);
