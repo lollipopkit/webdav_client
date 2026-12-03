@@ -163,15 +163,9 @@ WebdavException<T> _newResponseError<T extends Object?>(Response<T> resp,
 /// A 3xx that the transport could not follow because the server omitted the
 /// `Location` header, leaving nothing for the caller to act on.
 bool _isUnfollowableRedirect(Response<Object?> resp) {
-  switch (resp.statusCode) {
-    case 301:
-    case 302:
-    case 303:
-    case 307:
-    case 308:
-      final locations = resp.headers['location'];
-      return locations == null || locations.isEmpty;
-    default:
-      return false;
+  if (!isRedirectStatus(resp.statusCode)) {
+    return false;
   }
+  final locations = resp.headers['location'];
+  return locations == null || locations.isEmpty;
 }

@@ -97,19 +97,26 @@ void main() {
   });
 
   test(
-      'authenticated request does not automatically follow cross-origin redirects',
+      'non-safe methods do not automatically follow cross-origin redirects',
       () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() async => server.close(force: true));
 
     var count = 0;
+    final statuses = [
+      HttpStatus.found,
+      HttpStatus.seeOther,
+      HttpStatus.temporaryRedirect,
+      HttpStatus.permanentRedirect,
+    ];
 
     server.listen((request) async {
+      final status = statuses[count % statuses.length];
       count++;
       await request.drain();
       request.response
-        ..statusCode = HttpStatus.found
-        ..headers.set('Location', 'http://example.org/target');
+        ..statusCode = status
+        ..headers.set('Location', 'http://example.invalid/target');
       await request.response.close();
     });
 
@@ -119,14 +126,144 @@ void main() {
       pwd: 'pass',
     );
 
-    final response = await client.request<String>(
-      'GET',
-      target: '/source',
-      configure: (options) => options.responseType = ResponseType.plain,
+    const methods = ['PUT', 'POST', 'PROPFIND', 'DELETE'];
+    for (var i = 0; i < methods.length; i++) {
+      final response = await client.request<String>(
+        methods[i],
+        target: '/source',
+        configure: (options) => options.responseType = ResponseType.plain,
+      );
+      expect(response.statusCode, statuses[i]);
+    }
+    expect(count, methods.length);
+  });
+
+  test('authenticated GET follows 301, 307, and 308 cross-origin redirects',
+      () async {
+    final source = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() async {
+      await source.close(force: true);
+      await target.close(force: true);
+    });
+
+    final statuses = [
+      HttpStatus.movedPermanently,
+      HttpStatus.temporaryRedirect,
+      HttpStatus.permanentRedirect,
+    ];
+    var idx = 0;
+    final targetAuths = <String?>[];
+
+    source.listen((request) async {
+      await request.drain();
+      request.response
+        ..statusCode = statuses[idx++]
+        ..headers.set(
+          'Location',
+          'http://${target.address.host}:${target.port}/object.bin',
+        );
+      await request.response.close();
+    });
+
+    target.listen((request) async {
+      targetAuths.add(request.headers.value('Authorization'));
+      request.response
+        ..statusCode = HttpStatus.ok
+        ..add([4, 5, 6]);
+      await request.response.close();
+    });
+
+    final client = WebdavClient.basicAuth(
+      url: 'http://${source.address.host}:${source.port}',
+      user: 'user',
+      pwd: 'pass',
     );
 
-    expect(response.statusCode, HttpStatus.found);
-    expect(count, 1);
+    for (var i = 0; i < statuses.length; i++) {
+      expect(await client.read('/download'), [4, 5, 6]);
+    }
+    expect(targetAuths, [null, null, null]);
+  });
+
+  test('non-HTTP redirect targets are not followed', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() async => server.close(force: true));
+
+    var count = 0;
+    final targets = ['file:///etc/passwd', 'ftp://example.invalid/file'];
+
+    server.listen((request) async {
+      final location = targets[count++];
+      await request.drain();
+      request.response
+        ..statusCode = HttpStatus.found
+        ..headers.set('Location', location);
+      await request.response.close();
+    });
+
+    final client = WebdavClient.basicAuth(
+      url: 'http://${server.address.host}:${server.port}',
+      user: 'user',
+      pwd: 'pass',
+    );
+
+    for (var i = 0; i < targets.length; i++) {
+      final response = await client.request<String>(
+        'GET',
+        target: '/source',
+        configure: (options) => options.responseType = ResponseType.plain,
+      );
+      expect(response.statusCode, HttpStatus.found);
+    }
+    expect(count, targets.length);
+  });
+
+  test('authenticated read follows cross-origin download redirects', () async {
+    final source = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() async {
+      await source.close(force: true);
+      await target.close(force: true);
+    });
+
+    String? sourceAuth;
+    String? targetAuth;
+    String? targetPath;
+
+    source.listen((request) async {
+      sourceAuth = request.headers.value('Authorization');
+      await request.drain();
+      request.response
+        ..statusCode = HttpStatus.found
+        ..headers.set(
+          'Location',
+          'http://${target.address.host}:${target.port}/object.bin',
+        );
+      await request.response.close();
+    });
+
+    target.listen((request) async {
+      targetAuth = request.headers.value('Authorization');
+      targetPath = request.uri.path;
+      request.response
+        ..statusCode = HttpStatus.ok
+        ..add([7, 8, 9]);
+      await request.response.close();
+    });
+
+    final client = WebdavClient.basicAuth(
+      url: 'http://${source.address.host}:${source.port}',
+      user: 'user',
+      pwd: 'pass',
+    );
+
+    final bytes = await client.read('/download');
+
+    expect(sourceAuth, startsWith('Basic '));
+    expect(targetAuth, isNull);
+    expect(targetPath, '/object.bin');
+    expect(bytes, [7, 8, 9]);
   });
 
   test('NoAuth read follows cross-origin download redirects', () async {

@@ -67,6 +67,162 @@ void main() {
       final result = resolveAgainstBaseUrl('localhost/a', '//other.com/path');
       expect(result, contains('//other.com/path'));
     });
+
+    test('canFollowRedirect enforces scheme, downgrade, and method rules', () {
+      final httpsOrigin = Uri.parse('https://dav.example.com/file');
+      final httpOrigin = Uri.parse('http://dav.example.com/file');
+
+      // Same-origin allows any method.
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('https://dav.example.com:443/moved'),
+          302,
+          'PUT',
+        ),
+        isTrue,
+      );
+
+      // Cross-origin allows safe read methods over HTTPS or HTTP without downgrade.
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('https://s3.example.net/obj?sig=1'),
+          302,
+          'GET',
+        ),
+        isTrue,
+      );
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('https://s3.example.net/obj'),
+          302,
+          'head',
+        ),
+        isTrue,
+      );
+      expect(
+        canFollowRedirect(
+          httpOrigin,
+          Uri.parse('https://s3.example.net/obj'),
+          302,
+          'GET',
+        ),
+        isTrue,
+      );
+
+      // Cross-origin blocks non-safe methods (including 303 See Other).
+      for (final method in const ['PUT', 'POST', 'DELETE', 'PROPFIND', 'MKCOL']) {
+        for (final status in const [302, 303]) {
+          expect(
+            canFollowRedirect(
+              httpsOrigin,
+              Uri.parse('https://s3.example.net/obj'),
+              status,
+              method,
+            ),
+            isFalse,
+            reason: 'method $method ($status) should not cross origins',
+          );
+        }
+      }
+
+      // Cross-origin rejects GET/HEAD carrying a request body.
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('https://s3.example.net/obj'),
+          302,
+          'GET',
+          hasBody: true,
+        ),
+        isFalse,
+      );
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('https://s3.example.net/obj'),
+          303,
+          'HEAD',
+          hasBody: true,
+        ),
+        isFalse,
+      );
+
+      // userInfo is rejected on cross-origin or when changed on same-origin.
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('https://a:b@s3.example.net/obj'),
+          302,
+          'GET',
+        ),
+        isFalse,
+      );
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('https://a:b@dav.example.com/moved'),
+          302,
+          'GET',
+        ),
+        isFalse,
+      );
+      expect(
+        canFollowRedirect(
+          Uri.parse('https://u:p@dav.example.com/file'),
+          Uri.parse('https://u:p@dav.example.com/moved'),
+          302,
+          'GET',
+        ),
+        isTrue,
+      );
+
+      // HTTPS to HTTP downgrade is rejected even for GET/HEAD or same host.
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('http://dav.example.com/file'),
+          302,
+          'GET',
+        ),
+        isFalse,
+      );
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('http://s3.example.net/obj'),
+          302,
+          'HEAD',
+        ),
+        isFalse,
+      );
+
+      // Non-HTTP(S) schemes and hostless URIs are rejected.
+      for (final target in [
+        Uri.parse('file:///etc/passwd'),
+        Uri.parse('ftp://s3.example.net/obj'),
+        Uri.parse('http:///no-host'),
+      ]) {
+        expect(
+          canFollowRedirect(httpsOrigin, target, 302, 'GET'),
+          isFalse,
+          reason: '$target should be rejected',
+        );
+      }
+
+      // Non-redirect status codes are rejected.
+      expect(
+        canFollowRedirect(
+          httpsOrigin,
+          Uri.parse('https://dav.example.com/moved'),
+          200,
+          'GET',
+        ),
+        isFalse,
+      );
+    });
   });
 
   group('property_resolution edge cases', () {

@@ -132,6 +132,55 @@ bool sameOrigin(Uri a, Uri b) {
       port(a) == port(b);
 }
 
+/// Whether [statusCode] is a redirect status handled automatically.
+bool isRedirectStatus(int? statusCode) =>
+    statusCode == 301 ||
+    statusCode == 302 ||
+    statusCode == 303 ||
+    statusCode == 307 ||
+    statusCode == 308;
+
+/// Whether automatically following a redirect from [sourceUri] to [targetUri]
+/// is safe for [method].
+///
+/// Same-origin redirects are allowed for any method (unless the target injects
+/// different `userInfo`). Cross-origin redirects are allowed only for bodyless
+/// safe read methods (`GET`/`HEAD`) without `userInfo` — callers must strip
+/// sensitive headers on cross-origin hops — and never across an `https` to
+/// `http` downgrade or to non-HTTP(S) targets.
+bool canFollowRedirect(
+  Uri sourceUri,
+  Uri targetUri,
+  int? statusCode,
+  String method, {
+  bool hasBody = false,
+}) {
+  if (!isRedirectStatus(statusCode)) {
+    return false;
+  }
+  final targetScheme = targetUri.scheme.toLowerCase();
+  if ((targetScheme != 'http' && targetScheme != 'https') ||
+      targetUri.host.isEmpty) {
+    return false;
+  }
+  final isSameOrigin = sameOrigin(sourceUri, targetUri);
+  if (targetUri.userInfo.isNotEmpty &&
+      (!isSameOrigin || targetUri.userInfo != sourceUri.userInfo)) {
+    return false;
+  }
+  if (isSameOrigin) {
+    return true;
+  }
+  if (hasBody) {
+    return false;
+  }
+  if (sourceUri.scheme.toLowerCase() == 'https' && targetScheme != 'https') {
+    return false;
+  }
+  final normalized = method.toUpperCase();
+  return normalized == 'GET' || normalized == 'HEAD';
+}
+
 String _collectionPath(String path) => path.endsWith('/') ? path : '$path/';
 
 /// Resolve [target] against [baseUrl] as described by [PathMode.legacy].
