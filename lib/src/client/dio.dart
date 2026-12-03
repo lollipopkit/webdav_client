@@ -95,12 +95,16 @@ class _WdDio with DioMixin {
     }
 
     final uri = Uri.parse(client.absoluteUrl(path));
+    final effectiveMethod =
+        (options.method == null || options.method!.isEmpty)
+            ? method
+            : options.method!;
 
     // authorization
     if (!stripSensitiveRedirectHeaders) {
       final requestTarget = _requestTarget(uri);
       final authStr = client.auth.authorize(
-        method,
+        effectiveMethod,
         requestTarget,
         body: _digestBody(data),
       );
@@ -238,13 +242,14 @@ class _WdDio with DioMixin {
         // An unusable Location is handed back like a missing one.
         if (redirectPath == null) return resp;
         final redirectUri = Uri.parse(redirectPath);
+        final transmittedMethod = resp.requestOptions.method;
         // A redirect that is not followed keeps its body for the caller.
         if (!_canRedirectTo(
           uri,
           redirectUri,
           resp.statusCode,
-          method,
-          hasBody: data != null,
+          transmittedMethod,
+          hasBody: data != null || resp.requestOptions.data != null,
         )) {
           return resp;
         }
@@ -260,15 +265,16 @@ class _WdDio with DioMixin {
           );
         }
         // RFC 9110 §15.4.4: 303 turns everything but HEAD into a bodyless GET.
-        final seeOther =
-            resp.statusCode == 303 && method.toUpperCase() != 'HEAD';
+        final seeOther = resp.statusCode == 303 &&
+            transmittedMethod.toUpperCase() != 'HEAD';
         return req(
-          seeOther ? 'GET' : method,
+          seeOther ? 'GET' : transmittedMethod,
           redirectPath,
           data: seeOther ? null : data,
           optionsHandler: seeOther
               ? (Options options) {
                   optionsHandler?.call(options);
+                  options.method = 'GET';
                   _dropHeaders(options, _entityHeaders);
                 }
               : optionsHandler,

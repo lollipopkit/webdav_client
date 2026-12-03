@@ -364,6 +364,52 @@ void main() {
       expect(targetHits, 0);
     });
 
+    test('uses transmitted options.method when deciding cross-origin redirects',
+        () async {
+      final targetMethods = <String>[];
+      final targetAuths = <String?>[];
+      final target = await _serve((request) async {
+        targetMethods.add(request.method);
+        targetAuths.add(request.headers.value('authorization'));
+        request.response.write('ok');
+        await request.response.close();
+      });
+      final origin = await _serve((request) async {
+        await request.drain<void>();
+        request.response
+          ..statusCode = HttpStatus.found
+          ..headers.set('Location', '${_url(target)}/obj');
+        await request.response.close();
+      });
+
+      final client =
+          WebdavClient.basicAuth(url: _url(origin), user: 'u', pwd: 'p');
+
+      // Overriding a GET call to DELETE must block cross-origin redirect.
+      final blocked = await client.request<String>(
+        'GET',
+        target: '/override-delete',
+        configure: (options) => options.method = 'DELETE',
+      );
+      expect(blocked.statusCode, HttpStatus.found);
+      expect(targetMethods, isEmpty);
+
+      // Overriding a POST call to bodyless GET allows cross-origin redirect
+      // with credentials stripped.
+      final allowed = await client.request<String>(
+        'POST',
+        target: '/override-get',
+        configure: (options) {
+          options.method = 'GET';
+          options.responseType = ResponseType.plain;
+        },
+      );
+      expect(allowed.statusCode, HttpStatus.ok);
+      expect(allowed.data, 'ok');
+      expect(targetMethods, ['GET']);
+      expect(targetAuths, [null]);
+    });
+
     test('cross-origin 303 on GET strips both entity and sensitive headers',
         () async {
       final seen = <String, String?>{};
@@ -483,6 +529,27 @@ void main() {
 
       await WebdavClient.noAuth(url: _url(server)).head('/f');
       expect(methods, ['HEAD', 'HEAD']);
+    });
+
+    test('turns overridden non-HEAD method into GET on 303', () async {
+      final methods = <String>[];
+      final server = await _serve((request) async {
+        await request.drain<void>();
+        methods.add(request.method);
+        if (request.uri.path == '/f') {
+          request.response
+            ..statusCode = HttpStatus.seeOther
+            ..headers.set('Location', '/done');
+        }
+        await request.response.close();
+      });
+
+      await WebdavClient.noAuth(url: _url(server)).request<String>(
+        'GET',
+        target: '/f',
+        configure: (options) => options.method = 'POST',
+      );
+      expect(methods, ['POST', 'GET']);
     });
   });
 
