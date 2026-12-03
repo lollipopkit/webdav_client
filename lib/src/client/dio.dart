@@ -96,9 +96,10 @@ class _WdDio with DioMixin {
 
     final uri = Uri.parse(client.absoluteUrl(path));
     final effectiveMethod =
-        (options.method == null || options.method!.isEmpty)
-            ? method
-            : options.method!;
+        ((options.method == null || options.method!.isEmpty)
+                ? method
+                : options.method!)
+            .toUpperCase();
 
     // authorization
     if (!stripSensitiveRedirectHeaders) {

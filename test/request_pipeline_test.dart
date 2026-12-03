@@ -770,6 +770,43 @@ void main() {
       );
       expect(verified, 'ok');
     });
+
+    test('normalizes lowercase options.method override before signing',
+        () async {
+      String? verified;
+      final server = await _serve((request) async {
+        await request.drain<void>();
+        final auth = request.headers.value('authorization');
+        if (auth == null) {
+          request.response
+            ..statusCode = HttpStatus.unauthorized
+            ..headers.set(
+              'WWW-Authenticate',
+              'Digest realm="r", nonce="n", qop="auth"',
+            );
+        } else {
+          final p = _digestParams(auth);
+          final ha1 = _md5('u:r:p');
+          final ha2 = _md5('${request.method}:${p['uri']}');
+          final expected = _md5(
+            '$ha1:n:${p['nc']}:${p['cnonce']}:auth:$ha2',
+          );
+          verified = request.method == 'PUT' && p['response'] == expected
+              ? 'ok'
+              : 'mismatch:${request.method}';
+          request.response.statusCode =
+              verified == 'ok' ? HttpStatus.created : HttpStatus.unauthorized;
+        }
+        await request.response.close();
+      });
+
+      await WebdavClient(url: _url(server), auth: digest()).request<String>(
+        'GET',
+        target: '/f.txt',
+        configure: (options) => options.method = 'put',
+      );
+      expect(verified, 'ok');
+    });
   });
 
   test('COPY retries a 409 at most once', () async {
