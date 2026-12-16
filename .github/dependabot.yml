@@ -1,0 +1,16 @@
+version: 2
+
+updates:
+  - package-ecosystem: pub
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dart:
+        patterns:
+          - "*"
+
+  # test/apache/Dockerfile is not listed: it builds FROM alpine:latest, which
+  # Dependabot has no version to bump.
