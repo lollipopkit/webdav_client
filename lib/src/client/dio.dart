@@ -164,30 +164,36 @@ class _WdDio {
     // headers cannot be re-merged from `dio.options` without installing an
     // interceptor. Note that `DioMixin.fetch` does not check Dio's private
     // `_closed` flag before running interceptors/adapter.
+    final omitImpliedContentType = effectiveDropped.contains(
+      Headers.contentTypeHeader,
+    );
     final Response<T> resp;
-    if (signDigestAfterInterceptors) {
-      final signingDio = _SigningDio(
+    if (signDigestAfterInterceptors || omitImpliedContentType) {
+      final dispatchDio = _DispatchDio(
         dio,
-        InterceptorsWrapper(
-          onRequest: (options, handler) {
-            final authStr = client.auth.authorize(
-              options.method.toUpperCase(),
-              _requestTarget(options.uri),
-              body: _digestBody(options.data),
-            );
-            if (authStr != null) {
-              _setHeaderCaseInsensitive(
-                options.headers,
-                'authorization',
-                authStr,
-              );
-            }
-            handler.next(options);
-          },
-        ),
+        omitImpliedContentType: omitImpliedContentType,
+        trailingInterceptor: signDigestAfterInterceptors
+            ? InterceptorsWrapper(
+                onRequest: (options, handler) {
+                  final authStr = client.auth.authorize(
+                    options.method.toUpperCase(),
+                    _requestTarget(options.uri),
+                    body: _digestBody(options.data),
+                  );
+                  if (authStr != null) {
+                    _setHeaderCaseInsensitive(
+                      options.headers,
+                      'authorization',
+                      authStr,
+                    );
+                  }
+                  handler.next(options);
+                },
+              )
+            : null,
       );
       try {
-        resp = await signingDio.fetch<T>(requestOptions);
+        resp = await dispatchDio.fetch<T>(requestOptions);
       } on DioException catch (e) {
         if (e.error is WebdavException) {
           throw e.error as WebdavException;
@@ -233,7 +239,7 @@ class _WdDio {
               }
               // Stream bodies cannot be retried, so leave the client's auth
               // untouched rather than commit a challenge no retry used.
-              if (data is Stream) {
+              if (data is Stream || resp.requestOptions.data is Stream) {
                 throw WebdavException(
                   message:
                       'Cannot retry streamed request after 401; '
@@ -339,7 +345,8 @@ class _WdDio {
         }
         await _drainResponseData(resp.data);
         // 307/308 preserve the request body — streams can't be replayed.
-        if (resp.statusCode != 303 && data is Stream) {
+        if (resp.statusCode != 303 &&
+            (data is Stream || resp.requestOptions.data is Stream)) {
           throw WebdavException(
             message:
                 'Cannot follow redirect with streamed request body; '
@@ -1239,18 +1246,28 @@ const _sensitiveRedirectHeaders = <String>{
   'host',
 };
 
-/// Ephemeral [DioMixin] view over a caller's [Dio] that appends a trailing
-/// request signer without mutating the caller's [Dio.interceptors] or
-/// allocating a new [HttpClientAdapter].
-class _SigningDio with DioMixin {
-  _SigningDio(Dio delegate, Interceptor signer) {
+/// Ephemeral [DioMixin] view over a caller's [Dio] that optionally skips Dio's
+/// default `ImplyContentTypeInterceptor` and/or appends a trailing request
+/// interceptor without mutating the caller's [Dio.interceptors] or allocating
+/// a new [HttpClientAdapter].
+class _DispatchDio with DioMixin {
+  _DispatchDio(
+    Dio delegate, {
+    bool omitImpliedContentType = false,
+    Interceptor? trailingInterceptor,
+  }) {
     options = delegate.options;
     httpClientAdapter = delegate.httpClientAdapter;
     transformer = delegate.transformer;
     interceptors
       ..clear(keepImplyContentTypeInterceptor: false)
-      ..addAll(delegate.interceptors)
-      ..add(signer);
+      ..addAll(delegate.interceptors);
+    if (omitImpliedContentType) {
+      interceptors.removeImplyContentTypeInterceptor();
+    }
+    if (trailingInterceptor != null) {
+      interceptors.add(trailingInterceptor);
+    }
   }
 }
 

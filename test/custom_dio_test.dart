@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
@@ -776,6 +777,136 @@ void main() {
         expect(secondAuthHeader, contains('uri="/gateway/"'));
         // Caller's Dio interceptors must remain completely untouched.
         expect(customDio.interceptors, equals(initialInterceptors));
+      },
+    );
+
+    test(
+      'preserves explicit null Content-Type omission on raw String POST without mutating Dio interceptors',
+      () async {
+        final adapter = _RecordingAdapter(
+          (options) async => ResponseBody.fromString('ok', 200),
+        );
+        final customDio = Dio(BaseOptions(contentType: 'application/xml'))
+          ..httpClientAdapter = adapter;
+        final initialInterceptors = List<Interceptor>.of(
+          customDio.interceptors,
+        );
+
+        final client = WebdavClient.noAuth(
+          url: 'https://dav.example.test',
+          dio: customDio,
+        );
+
+        await client.request<String>(
+          'POST',
+          target: '/raw',
+          data: 'hello',
+          headers: <String, dynamic>{'Content-Type': null},
+          configure: (o) => o.responseType = ResponseType.plain,
+        );
+
+        final req = adapter.requests.single;
+        expect(req.headers.containsKey('content-type'), isFalse);
+        expect(req.contentType, isNull);
+        expect(customDio.interceptors, equals(initialInterceptors));
+      },
+    );
+
+    test(
+      'refuses Digest 401 retry and 307 redirect when an interceptor replaces body with a Stream',
+      () async {
+        final digestAdapter = _RecordingAdapter(
+          (options) async => ResponseBody.fromString(
+            '',
+            401,
+            headers: <String, List<String>>{
+              'www-authenticate': <String>[
+                'Digest realm="dav", nonce="stream-nonce", qop="auth", algorithm=SHA-256',
+              ],
+            },
+          ),
+        );
+        final digestDio = Dio()
+          ..httpClientAdapter = digestAdapter
+          ..interceptors.add(
+            InterceptorsWrapper(
+              onRequest: (options, handler) {
+                options.data = Stream<List<int>>.fromIterable(<List<int>>[
+                  utf8.encode('streamed'),
+                ]);
+                handler.next(options);
+              },
+            ),
+          );
+        final initialDigest = DigestAuth(
+          user: 'alice',
+          pwd: 'secret',
+          digestParts: DigestParts(null),
+        );
+        final digestClient = WebdavClient(
+          url: 'https://dav.example.test',
+          auth: initialDigest,
+          dio: digestDio,
+        );
+
+        await expectLater(
+          digestClient.write(
+            '/file.txt',
+            Uint8List.fromList(utf8.encode('hi')),
+          ),
+          throwsA(
+            isA<WebdavException>().having(
+              (e) => e.message,
+              'message',
+              contains('Cannot retry streamed request'),
+            ),
+          ),
+        );
+        expect(digestAdapter.requests, hasLength(1));
+        expect(identical(digestClient.auth, initialDigest), isTrue);
+
+        final redirectAdapter = _RecordingAdapter(
+          (options) async => ResponseBody.fromString(
+            '',
+            307,
+            headers: <String, List<String>>{
+              'location': <String>['https://dav.example.test/moved.txt'],
+            },
+          ),
+        );
+        final redirectDio = Dio()
+          ..httpClientAdapter = redirectAdapter
+          ..interceptors.add(
+            InterceptorsWrapper(
+              onRequest: (options, handler) {
+                if (options.method == 'PUT') {
+                  options.data = Stream<List<int>>.fromIterable(<List<int>>[
+                    utf8.encode('streamed'),
+                  ]);
+                }
+                handler.next(options);
+              },
+            ),
+          );
+        final redirectClient = WebdavClient.noAuth(
+          url: 'https://dav.example.test',
+          dio: redirectDio,
+        );
+
+        await expectLater(
+          redirectClient.write(
+            '/file.txt',
+            Uint8List.fromList(utf8.encode('hi')),
+          ),
+          throwsA(
+            isA<WebdavException>().having(
+              (e) => e.message,
+              'message',
+              contains('Cannot follow redirect with streamed request body'),
+            ),
+          ),
+        );
+        expect(redirectAdapter.requests, hasLength(1));
       },
     );
   });
