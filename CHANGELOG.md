@@ -1,5 +1,29 @@
 # Changelog
 
+## [3.1.0]
+
+### Added
+
+- Exposed `WebdavClient.dio` and re-exported `Dio` from `webdav_client_plus.dart`
+  so callers can attach interceptors or configure `HttpClientAdapter`.
+- Added an optional `Dio? dio` parameter to all `WebdavClient` constructors
+  (`WebdavClient`, `basicAuth`, `bearerToken`, `noAuth`) so callers can supply a
+  custom or shared `Dio` instance.
+
+### Changed
+
+- `WebdavClient` no longer mutates a supplied `Dio`'s `options` or
+  `interceptors`. Headers and timeouts are stored in `WebdavOptions` and merged
+  per request (`per-request Options > WebdavOptions > dio.options`), and
+  requests always resolve against `WebdavClient.url` without inheriting
+  `dio.options.baseUrl` or `dio.options.queryParameters`.
+- Replaced the internal drop-headers interceptor with pre-dispatch header
+  stripping on composed `RequestOptions`, keeping cross-origin credential and
+  303 entity-header stripping intact even if `dio.interceptors` is cleared.
+- Digest authentication now signs against the final request target, method, and
+  body after custom request interceptors run, using an ephemeral delegate that
+  leaves the caller's `Dio` untouched.
+
 ## [3.0.1]
 
 ### Fixed
