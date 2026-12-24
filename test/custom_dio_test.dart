@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:test/test.dart';
 import 'package:webdav_client_plus/webdav_client_plus.dart';
@@ -687,6 +688,94 @@ void main() {
           adapter.requests[1].uri.toString(),
           'https://dav.example.test/dav/photos/thumb.jpg',
         );
+      },
+    );
+
+    test(
+      'Digest auth signs the interceptor-rewritten path and method without mutating custom Dio',
+      () async {
+        String? firstAuthHeader;
+        String? secondAuthHeader;
+        final adapter = _RecordingAdapter((options) async {
+          final auth = options.headers['authorization'] as String?;
+          if (auth == null) {
+            return ResponseBody.fromString(
+              '',
+              401,
+              headers: <String, List<String>>{
+                'www-authenticate': <String>[
+                  'Digest realm="dav", nonce="rewritten-nonce", qop="auth", algorithm=SHA-256',
+                ],
+              },
+            );
+          }
+          if (firstAuthHeader == null) {
+            firstAuthHeader = auth;
+          } else {
+            secondAuthHeader = auth;
+          }
+          // Verify both the Digest `uri="..."` and RFC 7616 SHA-256 `response`
+          // match the interceptor-rewritten method and path.
+          final expectedPath = options.uri.path;
+          final cnonce = RegExp('cnonce="([^"]+)"').firstMatch(auth)?.group(1);
+          final nc = RegExp('nc=([0-9a-fA-F]+)').firstMatch(auth)?.group(1);
+          final digest = RegExp(
+            'response="([^"]+)"',
+          ).firstMatch(auth)?.group(1);
+          String h(String s) => sha256.convert(utf8.encode(s)).toString();
+          final ha1 = h('alice:dav:secret');
+          final ha2 = h('${options.method}:$expectedPath');
+          final expectedDigest = h(
+            '$ha1:rewritten-nonce:$nc:$cnonce:auth:$ha2',
+          );
+          if (!auth.contains('uri="$expectedPath"') ||
+              digest != expectedDigest) {
+            return ResponseBody.fromString('digest mismatch', 401);
+          }
+          return ResponseBody.fromString('', 200);
+        });
+
+        final customDio = Dio()
+          ..httpClientAdapter = adapter
+          ..interceptors.add(
+            InterceptorsWrapper(
+              onRequest: (options, handler) {
+                if (options.path.contains('/dav/')) {
+                  options.path = options.path.replaceFirst(
+                    '/dav/',
+                    '/gateway/',
+                  );
+                }
+                if (options.method == 'HEAD') {
+                  options.method = 'GET';
+                }
+                handler.next(options);
+              },
+            ),
+          );
+        final initialInterceptors = List<Interceptor>.of(
+          customDio.interceptors,
+        );
+
+        final client = WebdavClient(
+          url: 'https://dav.example.test/dav',
+          auth: DigestAuth(
+            user: 'alice',
+            pwd: 'secret',
+            digestParts: DigestParts(null),
+          ),
+          dio: customDio,
+        );
+
+        // First request: 401 challenge then retry signed against /gateway/photos.
+        await client.head('/photos');
+        // Second request (nonce cached): signed immediately against /gateway/.
+        await client.ping();
+
+        expect(firstAuthHeader, contains('uri="/gateway/photos"'));
+        expect(secondAuthHeader, contains('uri="/gateway/"'));
+        // Caller's Dio interceptors must remain completely untouched.
+        expect(customDio.interceptors, equals(initialInterceptors));
       },
     );
   });

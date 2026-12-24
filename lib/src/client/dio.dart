@@ -73,8 +73,15 @@ class _WdDio {
             .toUpperCase();
     options.method = effectiveMethod;
 
-    // Authorization
-    if (!stripSensitiveRedirectHeaders) {
+    // Authorization: Basic/Bearer are independent of path/method rewrites so
+    // they can be attached before `compose()`. Digest signs the transmitted
+    // method, request-target URI, and (for auth-int) body, so when DigestAuth
+    // is active we sign in a trailing interceptor on an ephemeral `_SigningDio`
+    // delegate that runs after all caller request interceptors without mutating
+    // the caller's `Dio`.
+    final signDigestAfterInterceptors =
+        !stripSensitiveRedirectHeaders && client.auth is DigestAuth;
+    if (!stripSensitiveRedirectHeaders && !signDigestAfterInterceptors) {
       final requestTarget = _requestTarget(uri);
       final authStr = client.auth.authorize(
         effectiveMethod,
@@ -157,7 +164,39 @@ class _WdDio {
     // headers cannot be re-merged from `dio.options` without installing an
     // interceptor. Note that `DioMixin.fetch` does not check Dio's private
     // `_closed` flag before running interceptors/adapter.
-    final resp = await dio.fetch<T>(requestOptions);
+    final Response<T> resp;
+    if (signDigestAfterInterceptors) {
+      final signingDio = _SigningDio(
+        dio,
+        InterceptorsWrapper(
+          onRequest: (options, handler) {
+            final authStr = client.auth.authorize(
+              options.method.toUpperCase(),
+              _requestTarget(options.uri),
+              body: _digestBody(options.data),
+            );
+            if (authStr != null) {
+              _setHeaderCaseInsensitive(
+                options.headers,
+                'authorization',
+                authStr,
+              );
+            }
+            handler.next(options);
+          },
+        ),
+      );
+      try {
+        resp = await signingDio.fetch<T>(requestOptions);
+      } on DioException catch (e) {
+        if (e.error is WebdavException) {
+          throw e.error as WebdavException;
+        }
+        rethrow;
+      }
+    } else {
+      resp = await dio.fetch<T>(requestOptions);
+    }
 
     if (resp.statusCode == 401) {
       await _drainResponseData(resp.data);
@@ -1199,6 +1238,21 @@ const _sensitiveRedirectHeaders = <String>{
   'destination',
   'host',
 };
+
+/// Ephemeral [DioMixin] view over a caller's [Dio] that appends a trailing
+/// request signer without mutating the caller's [Dio.interceptors] or
+/// allocating a new [HttpClientAdapter].
+class _SigningDio with DioMixin {
+  _SigningDio(Dio delegate, Interceptor signer) {
+    options = delegate.options;
+    httpClientAdapter = delegate.httpClientAdapter;
+    transformer = delegate.transformer;
+    interceptors
+      ..clear(keepImplyContentTypeInterceptor: false)
+      ..addAll(delegate.interceptors)
+      ..add(signer);
+  }
+}
 
 bool _isSuccessfulReadStatus(int? statusCode) =>
     statusCode == 200 || statusCode == 206;
