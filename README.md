@@ -83,6 +83,29 @@ client.setConnectTimeout(8000); // milliseconds
 await client.ping(); // throws if the server is unreachable
 ```
 
+### Custom Dio and interceptors
+
+Pass a custom `Dio` instance (for custom adapters, proxies, or shared interceptors) or configure the default one through `client.dio`:
+
+```dart
+import 'package:dio/dio.dart';
+import 'package:webdav_client_plus/webdav_client_plus.dart';
+
+final dio = Dio()..interceptors.add(LogInterceptor());
+final client = WebdavClient.basicAuth(
+  url: 'https://example.com/dav',
+  user: 'u',
+  pwd: 'p',
+  dio: dio,
+);
+// Or attach interceptors to the default Dio:
+// client.dio.interceptors.add(LogInterceptor());
+```
+
+`WebdavClient` never mutates a supplied `Dio`'s `options` or `interceptors`. Headers and timeouts are merged per request with precedence `per-request Options > WebdavOptions > dio.options`, and requests always resolve against `WebdavClient.url` without inheriting `dio.options.baseUrl` or `dio.options.queryParameters`.
+
+Custom interceptors run *after* WebDAV strips credentials on cross-origin redirects, and are invoked on every redirect hop and 401 Digest retry. If a custom interceptor injects `Authorization` or other secrets, check the target origin/host before attaching them.
+
 ## Usage
 
 ### List and inspect
