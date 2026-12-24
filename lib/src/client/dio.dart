@@ -1,48 +1,23 @@
 part of 'client.dart';
 
-/// Thin wrapper around `dio` that injects WebDAV-specific behaviour such as
-/// automatic auth retries, base URL resolution and RFC 4918 error translation.
-class _WdDio with DioMixin {
+/// Thin wrapper around a [Dio] instance that injects WebDAV-specific behaviour
+/// such as automatic auth retries, base URL resolution, per-request header and
+/// timeout merging, and RFC 4918 error translation without mutating [dio].
+class _WdDio {
   final WebdavClient client;
+  final Dio dio;
 
-  /// Configure the underlying dio mixin with sensible defaults (no automatic
-  /// redirects, passthrough status validation) while wiring the correct adapter
-  /// for the current platform.
-  _WdDio({required this.client}) {
-    options = BaseOptions(
-      headers: Map<String, dynamic>.of(client.webdavOptions.headers),
-      connectTimeout: client.webdavOptions.connectTimeout,
-      sendTimeout: client.webdavOptions.sendTimeout,
-      receiveTimeout: client.webdavOptions.receiveTimeout,
-    );
-    options.followRedirects = false;
-
-    options.validateStatus = (status) => true;
-
-    httpClientAdapter = getAdapter();
-    // dio merges client-wide headers after Options, so headers a request
-    // must not carry are dropped from the final RequestOptions.
-    interceptors.add(InterceptorsWrapper(
-      onRequest: (options, handler) {
-        final drop = options.extra.remove(_dropHeadersKey);
-        if (drop is Set<String>) {
-          final keys = options.headers.keys
-              .where((key) => drop.contains(key.toLowerCase()))
-              .toList();
-          keys.forEach(options.headers.remove);
-          if (drop.contains(Headers.contentTypeHeader)) {
-            options.contentType = null;
-          }
-        }
-        handler.next(options);
-      },
-    ));
-  }
+  /// Use [dio] when supplied, or create a default [Dio] instance.
+  _WdDio({required this.client, Dio? dio}) : dio = dio ?? Dio();
 
   /// Issue an HTTP request using WebDAV-aware defaults.
   ///
   /// - Resolves relative [path] entries against [WebdavClient.url].
+  /// - Merges headers and timeouts per request with precedence:
+  ///   per-request [Options] > [WebdavClient.webdavOptions] > [Dio.options].
   /// - Injects Authorization headers via the configured [Auth] strategy.
+  /// - Composes [RequestOptions] and strips dropped/sensitive redirect headers
+  ///   before calling [Dio.fetch], without installing interceptors on [dio].
   /// - Retries 401 responses once when a Digest challenge is received.
   /// - Preserves the raw [Response] so higher-level helpers can perform
   ///   RFC-specific validation.
@@ -57,42 +32,38 @@ class _WdDio with DioMixin {
     int redirectCount = 0,
     int authRetryCount = 0,
     bool stripSensitiveRedirectHeaders = false,
+    Set<String> droppedHeaders = const <String>{},
   }) async {
-    // options
-    final options = Options(method: method);
-    options.headers ??= {};
+    if (cancelToken != null && cancelToken.isCancelled) {
+      throw cancelToken.cancelError!;
+    }
 
+    // Per-request options.
+    final options = Options(method: method, headers: <String, dynamic>{});
     if (optionsHandler != null) {
       optionsHandler(options);
     }
 
-    if (stripSensitiveRedirectHeaders) {
-      _dropHeaders(options, _sensitiveRedirectHeaders);
-    }
+    // Merge headers with precedence: per-request > WebdavOptions > dio.options.
+    // `options.compose(dio.options, ...)` handles merging over `dio.options`,
+    // so we layer `perRequestHeaders` over `client.webdavOptions.headers` here.
+    final mergedHeaders = _mergeHeaders(
+      client.webdavOptions.headers,
+      options.headers,
+    );
+    options.headers = mergedHeaders;
 
-    final headers = options.headers;
-    if (headers != null) {
-      final hasIfHeader = headers.entries.any(
-        (entry) =>
-            entry.key.toLowerCase() == 'if' &&
-            entry.value != null &&
-            entry.value.toString().isNotEmpty,
-      );
-      if (hasIfHeader) {
-        final hasCacheControl = headers.keys.any(
-          (key) => key.toLowerCase() == 'cache-control',
-        );
-        if (!hasCacheControl) {
-          headers['Cache-Control'] = 'no-cache';
-        }
-        final hasPragma = headers.keys.any(
-          (key) => key.toLowerCase() == 'pragma',
-        );
-        if (!hasPragma) {
-          headers['Pragma'] = 'no-cache';
-        }
-      }
-    }
+    // Apply WebdavOptions timeouts as fallback when not set per request;
+    // unset (null) timeouts fall through to `dio.options` in `compose()`.
+    final wdOptions = client.webdavOptions;
+    options.connectTimeout ??= wdOptions.connectTimeout;
+    options.sendTimeout ??= wdOptions.sendTimeout;
+    options.receiveTimeout ??= wdOptions.receiveTimeout;
+
+    // Enforce WebDAV redirect and status handling per request so a shared or
+    // customized Dio instance is neither mutated nor able to bypass retries.
+    options.followRedirects = false;
+    options.validateStatus = (status) => true;
 
     final uri = Uri.parse(client.absoluteUrl(path));
     final effectiveMethod =
@@ -100,9 +71,17 @@ class _WdDio with DioMixin {
                 ? method
                 : options.method!)
             .toUpperCase();
+    options.method = effectiveMethod;
 
-    // authorization
-    if (!stripSensitiveRedirectHeaders) {
+    // Authorization: Basic/Bearer are independent of path/method rewrites so
+    // they can be attached before `compose()`. Digest signs the transmitted
+    // method, request-target URI, and (for auth-int) body, so when DigestAuth
+    // is active we sign in a trailing interceptor on an ephemeral `_SigningDio`
+    // delegate that runs after all caller request interceptors without mutating
+    // the caller's `Dio`.
+    final signDigestAfterInterceptors =
+        !stripSensitiveRedirectHeaders && client.auth is DigestAuth;
+    if (!stripSensitiveRedirectHeaders && !signDigestAfterInterceptors) {
       final requestTarget = _requestTarget(uri);
       final authStr = client.auth.authorize(
         effectiveMethod,
@@ -110,17 +89,120 @@ class _WdDio with DioMixin {
         body: _digestBody(data),
       );
       if (authStr != null) {
-        options.headers?['authorization'] = authStr;
+        _setHeaderCaseInsensitive(mergedHeaders, 'authorization', authStr);
       }
     }
-    final resp = await requestUri<T>(
-      uri,
-      options: options,
+
+    // Explicit null header values mean "omit this header". Remove them before
+    // `compose()` so a `Content-Type: null` header does not collide with
+    // `dio.options.contentType` inside Dio's `RequestOptions` constructor.
+    final nullDropped = <String>{};
+    mergedHeaders.removeWhere((key, value) {
+      if (value == null) {
+        final lower = key.toLowerCase();
+        if (lower != Headers.contentTypeHeader || options.contentType == null) {
+          nullDropped.add(lower);
+        }
+        return true;
+      }
+      return false;
+    });
+
+    final requestOptions = options.compose(
+      dio.options,
+      uri.toString(),
       data: data,
       onSendProgress: onSendProgress,
       onReceiveProgress: onReceiveProgress,
       cancelToken: cancelToken,
+      sourceStackTrace: StackTrace.current,
     );
+    // WebdavClient always resolves against its own `url`; never inherit
+    // `baseUrl` or `queryParameters` from a shared Dio (which would break
+    // Digest URI signing, hijack relative URLs, or leak params cross-origin).
+    requestOptions
+      ..baseUrl = ''
+      ..queryParameters.clear();
+
+    final effectiveDropped = <String>{
+      ...droppedHeaders,
+      ...nullDropped,
+      if (stripSensitiveRedirectHeaders) ..._sensitiveRedirectHeaders,
+    };
+    if (effectiveDropped.isNotEmpty) {
+      final keys = requestOptions.headers.keys
+          .where((key) => effectiveDropped.contains(key.toLowerCase()))
+          .toList();
+      keys.forEach(requestOptions.headers.remove);
+      if (effectiveDropped.contains(Headers.contentTypeHeader)) {
+        requestOptions.contentType = null;
+      }
+    }
+
+    final hasIfHeader = requestOptions.headers.entries.any(
+      (entry) =>
+          entry.key.toLowerCase() == 'if' &&
+          entry.value != null &&
+          entry.value.toString().isNotEmpty,
+    );
+    if (hasIfHeader) {
+      final hasCacheControl = requestOptions.headers.keys.any(
+        (key) => key.toLowerCase() == 'cache-control',
+      );
+      if (!hasCacheControl) {
+        requestOptions.headers['Cache-Control'] = 'no-cache';
+      }
+      final hasPragma = requestOptions.headers.keys.any(
+        (key) => key.toLowerCase() == 'pragma',
+      );
+      if (!hasPragma) {
+        requestOptions.headers['Pragma'] = 'no-cache';
+      }
+    }
+
+    // Dispatch via `dio.fetch` rather than `dio.requestUri` so stripped
+    // headers cannot be re-merged from `dio.options` without installing an
+    // interceptor. Note that `DioMixin.fetch` does not check Dio's private
+    // `_closed` flag before running interceptors/adapter.
+    final omitImpliedContentType = effectiveDropped.contains(
+      Headers.contentTypeHeader,
+    );
+    final Response<T> resp;
+    if (signDigestAfterInterceptors || omitImpliedContentType) {
+      final dispatchDio = _DispatchDio(
+        dio,
+        omitImpliedContentType: omitImpliedContentType,
+        trailingInterceptor: signDigestAfterInterceptors
+            ? InterceptorsWrapper(
+                onRequest: (options, handler) {
+                  final authStr = client.auth.authorize(
+                    options.method.toUpperCase(),
+                    _requestTarget(options.uri),
+                    body: _digestBody(options.data),
+                  );
+                  if (authStr != null) {
+                    _setHeaderCaseInsensitive(
+                      options.headers,
+                      'authorization',
+                      authStr,
+                    );
+                  }
+                  handler.next(options);
+                },
+              )
+            : null,
+      );
+      try {
+        resp = await dispatchDio.fetch<T>(requestOptions);
+      } on DioException catch (e) {
+        if (e.error is WebdavException) {
+          throw e.error as WebdavException;
+        }
+        rethrow;
+      }
+    } else {
+      resp = await dio.fetch<T>(requestOptions);
+    }
 
     if (resp.statusCode == 401) {
       await _drainResponseData(resp.data);
@@ -140,7 +222,8 @@ class _WdDio with DioMixin {
             final digestHeader = _pickDigestChallenge(challenges);
             if (digestHeader == null && offers('digest')) {
               throw WebdavException(
-                message: 'Digest auth failed, no supported algorithm or qop '
+                message:
+                    'Digest auth failed, no supported algorithm or qop '
                     'offered',
                 statusCode: 401,
                 response: resp,
@@ -156,9 +239,10 @@ class _WdDio with DioMixin {
               }
               // Stream bodies cannot be retried, so leave the client's auth
               // untouched rather than commit a challenge no retry used.
-              if (data is Stream) {
+              if (data is Stream || resp.requestOptions.data is Stream) {
                 throw WebdavException(
-                  message: 'Cannot retry streamed request after 401; '
+                  message:
+                      'Cannot retry streamed request after 401; '
                       'use in-memory bytes for PUT requests that may require auth',
                   statusCode: 401,
                   response: resp,
@@ -181,6 +265,7 @@ class _WdDio with DioMixin {
                 redirectCount: redirectCount,
                 authRetryCount: authRetryCount + 1,
                 stripSensitiveRedirectHeaders: stripSensitiveRedirectHeaders,
+                droppedHeaders: droppedHeaders,
               );
             }
 
@@ -239,14 +324,18 @@ class _WdDio with DioMixin {
             response: resp,
           );
         }
-        final redirectPath = _resolveRedirectLocation(uri, locations.first);
+        final transmittedUri = resp.requestOptions.uri;
+        final redirectPath = _resolveRedirectLocation(
+          transmittedUri,
+          locations.first,
+        );
         // An unusable Location is handed back like a missing one.
         if (redirectPath == null) return resp;
         final redirectUri = Uri.parse(redirectPath);
         final transmittedMethod = resp.requestOptions.method;
         // A redirect that is not followed keeps its body for the caller.
         if (!_canRedirectTo(
-          uri,
+          transmittedUri,
           redirectUri,
           resp.statusCode,
           transmittedMethod,
@@ -256,9 +345,11 @@ class _WdDio with DioMixin {
         }
         await _drainResponseData(resp.data);
         // 307/308 preserve the request body — streams can't be replayed.
-        if (resp.statusCode != 303 && data is Stream) {
+        if (resp.statusCode != 303 &&
+            (data is Stream || resp.requestOptions.data is Stream)) {
           throw WebdavException(
-            message: 'Cannot follow redirect with streamed request body; '
+            message:
+                'Cannot follow redirect with streamed request body; '
                 'use in-memory bytes for uploads that may be redirected',
             statusCode: resp.statusCode,
             statusMessage: resp.statusMessage,
@@ -266,8 +357,8 @@ class _WdDio with DioMixin {
           );
         }
         // RFC 9110 §15.4.4: 303 turns everything but HEAD into a bodyless GET.
-        final seeOther = resp.statusCode == 303 &&
-            transmittedMethod.toUpperCase() != 'HEAD';
+        final seeOther =
+            resp.statusCode == 303 && transmittedMethod.toUpperCase() != 'HEAD';
         return req(
           seeOther ? 'GET' : transmittedMethod,
           redirectPath,
@@ -276,7 +367,6 @@ class _WdDio with DioMixin {
               ? (Options options) {
                   optionsHandler?.call(options);
                   options.method = 'GET';
-                  _dropHeaders(options, _entityHeaders);
                 }
               : optionsHandler,
           onSendProgress: onSendProgress,
@@ -286,7 +376,11 @@ class _WdDio with DioMixin {
           authRetryCount: authRetryCount,
           // Once a hop left the origin, later hops must not restore secrets.
           stripSensitiveRedirectHeaders:
-              stripSensitiveRedirectHeaders || !sameOrigin(uri, redirectUri),
+              stripSensitiveRedirectHeaders ||
+              !sameOrigin(transmittedUri, redirectUri),
+          droppedHeaders: seeOther
+              ? {...droppedHeaders, ..._entityHeaders}
+              : droppedHeaders,
         );
       }
       // No Location to follow: hand the response back so callers of the raw
@@ -315,22 +409,39 @@ class _WdDio with DioMixin {
     int? statusCode,
     String method, {
     bool hasBody = false,
-  }) =>
-      canFollowRedirect(
-        sourceUri,
-        targetUri,
-        statusCode,
-        method,
-        hasBody: hasBody,
-      );
+  }) => canFollowRedirect(
+    sourceUri,
+    targetUri,
+    statusCode,
+    method,
+    hasBody: hasBody,
+  );
 
-  /// Keep [names] (lowercase) off the request, including client-wide ones
-  /// that dio merges in after [options]; the interceptor removes those.
-  void _dropHeaders(Options options, Set<String> names) {
-    options.headers?.removeWhere((key, _) => names.contains(key.toLowerCase()));
-    final extra = options.extra ??= {};
-    final dropped = extra[_dropHeadersKey] as Set<String>?;
-    extra[_dropHeadersKey] = {...?dropped, ...names};
+  /// Merge [override] headers onto [base] headers case-insensitively.
+  Map<String, dynamic> _mergeHeaders(
+    Map<String, dynamic> base,
+    Map<String, dynamic>? override,
+  ) {
+    final merged = <String, dynamic>{};
+    for (final entry in base.entries) {
+      _setHeaderCaseInsensitive(merged, entry.key, entry.value);
+    }
+    if (override != null) {
+      for (final entry in override.entries) {
+        _setHeaderCaseInsensitive(merged, entry.key, entry.value);
+      }
+    }
+    return merged;
+  }
+
+  void _setHeaderCaseInsensitive(
+    Map<String, dynamic> headers,
+    String key,
+    dynamic value,
+  ) {
+    final lower = key.toLowerCase();
+    headers.removeWhere((existing, _) => existing.toLowerCase() == lower);
+    headers[key] = value;
   }
 
   /// Read an unsuccessful streamed response into a [WebdavException], so the
@@ -342,9 +453,9 @@ class _WdDio with DioMixin {
     final text = body == null
         ? null
         : await utf8.decoder
-            .bind(body.stream)
-            .join()
-            .catchError((Object _) => '');
+              .bind(body.stream)
+              .join()
+              .catchError((Object _) => '');
     return _newResponseError(
       Response<String>(
         data: text,
@@ -409,6 +520,7 @@ class _WdDio with DioMixin {
         if (headers != null && headers.isNotEmpty) {
           options.headers?.addAll(headers);
         }
+        options.responseType = ResponseType.plain;
       },
       cancelToken: cancelToken,
     );
@@ -505,6 +617,7 @@ class _WdDio with DioMixin {
                 false)) {
           options.headers?['Content-Type'] = 'application/xml;charset=UTF-8';
         }
+        options.responseType = ResponseType.plain;
       },
       cancelToken: cancelToken,
     );
@@ -524,6 +637,7 @@ class _WdDio with DioMixin {
         if (headers != null && headers.isNotEmpty) {
           options.headers?.addAll(headers);
         }
+        options.responseType = ResponseType.plain;
       },
       cancelToken: cancelToken,
     );
@@ -780,21 +894,24 @@ class _WdDio with DioMixin {
     subscription = stream.listen(
       (data) {
         subscription.pause();
-        asyncWrite = fileReader.writeFrom(data).then((_) {
-          received += data.length;
-          onProgress?.call(received, total);
-          if (cancelToken == null || !cancelToken.isCancelled) {
-            subscription.resume();
-          }
-        }).catchError((Object err) async {
-          try {
-            await subscription.cancel();
-            // This handler is part of asyncWrite, so it must not await it.
-            await closeAndDelete(awaitWrite: false);
-          } finally {
-            fail(err);
-          }
-        });
+        asyncWrite = fileReader
+            .writeFrom(data)
+            .then((_) {
+              received += data.length;
+              onProgress?.call(received, total);
+              if (cancelToken == null || !cancelToken.isCancelled) {
+                subscription.resume();
+              }
+            })
+            .catchError((Object err) async {
+              try {
+                await subscription.cancel();
+                // This handler is part of asyncWrite, so it must not await it.
+                await closeAndDelete(awaitWrite: false);
+              } finally {
+                fail(err);
+              }
+            });
       },
       onDone: () async {
         Object? closeError;
@@ -867,6 +984,7 @@ class _WdDio with DioMixin {
           additionalHeaders: additionalHeaders,
         );
         options.headers?.addAll(headers);
+        options.responseType = ResponseType.plain;
       },
       onSendProgress: onProgress,
       cancelToken: cancelToken,
@@ -907,6 +1025,7 @@ class _WdDio with DioMixin {
           additionalHeaders: additionalHeaders,
         );
         options.headers?.addAll(headers);
+        options.responseType = ResponseType.plain;
       },
       onSendProgress: onProgress,
       cancelToken: cancelToken,
@@ -930,6 +1049,7 @@ class _WdDio with DioMixin {
     Map<String, dynamic>? headers,
     CancelToken? cancelToken,
   }) async {
+    final hasBody = dataStr != null && dataStr.isNotEmpty;
     final resp = await req<String>(
       'LOCK',
       path,
@@ -941,13 +1061,14 @@ class _WdDio with DioMixin {
           requestHeaders.addAll(headers);
         }
 
-        requestHeaders['Timeout'] =
-            _serializeTimeoutHeader(timeout, timeoutPreferences);
+        requestHeaders['Timeout'] = _serializeTimeoutHeader(
+          timeout,
+          timeoutPreferences,
+        );
         if (ifHeader != null) {
           requestHeaders['If'] = ifHeader;
         }
 
-        final hasBody = dataStr != null && dataStr.isNotEmpty;
         if (hasBody) {
           final hasContentType = requestHeaders.keys.any(
             (key) => key.toLowerCase() == Headers.contentTypeHeader,
@@ -956,16 +1077,14 @@ class _WdDio with DioMixin {
             requestHeaders['Content-Type'] = 'application/xml;charset=UTF-8';
           }
           requestHeaders['Depth'] = depth.value;
-        } else {
-          requestHeaders.remove('Content-Type');
-          requestHeaders.remove('content-type');
-          requestHeaders.remove('Depth');
-          requestHeaders.remove('depth');
         }
 
         options.responseType = ResponseType.plain;
       },
       cancelToken: cancelToken,
+      droppedHeaders: hasBody
+          ? const <String>{}
+          : const <String>{Headers.contentTypeHeader, 'depth'},
     );
 
     final status = resp.statusCode;
@@ -984,14 +1103,20 @@ class _WdDio with DioMixin {
     CancelToken? cancelToken,
   }) async {
     final normalizedToken = client._formatLockTokenHeader(lockToken);
-    final resp = await req('UNLOCK', path, optionsHandler: (options) {
-      if (headers != null && headers.isNotEmpty) {
-        options.headers?.addAll(headers);
-      }
-      options.headers?['Lock-Token'] = normalizedToken;
-      options.headers?.remove('Cache-Control');
-      options.headers?.remove('Pragma');
-    }, cancelToken: cancelToken);
+    final resp = await req(
+      'UNLOCK',
+      path,
+      optionsHandler: (options) {
+        if (headers != null && headers.isNotEmpty) {
+          options.headers?.addAll(headers);
+        }
+        options.headers?['Lock-Token'] = normalizedToken;
+        options.headers?.remove('Cache-Control');
+        options.headers?.remove('Pragma');
+        options.responseType = ResponseType.plain;
+      },
+      cancelToken: cancelToken,
+    );
 
     final status = resp.statusCode;
     if (status != 204 && status != 200) {
@@ -1111,8 +1236,6 @@ const _parentMkcolFilteredHeaders = <String>{
   ..._entityHeaders,
 };
 
-const _dropHeadersKey = 'webdav_client_plus.dropHeaders';
-
 const _sensitiveRedirectHeaders = <String>{
   'authorization',
   'cookie',
@@ -1122,6 +1245,31 @@ const _sensitiveRedirectHeaders = <String>{
   'destination',
   'host',
 };
+
+/// Ephemeral [DioMixin] view over a caller's [Dio] that optionally skips Dio's
+/// default `ImplyContentTypeInterceptor` and/or appends a trailing request
+/// interceptor without mutating the caller's [Dio.interceptors] or allocating
+/// a new [HttpClientAdapter].
+class _DispatchDio with DioMixin {
+  _DispatchDio(
+    Dio delegate, {
+    bool omitImpliedContentType = false,
+    Interceptor? trailingInterceptor,
+  }) {
+    options = delegate.options;
+    httpClientAdapter = delegate.httpClientAdapter;
+    transformer = delegate.transformer;
+    interceptors
+      ..clear(keepImplyContentTypeInterceptor: false)
+      ..addAll(delegate.interceptors);
+    if (omitImpliedContentType) {
+      interceptors.removeImplyContentTypeInterceptor();
+    }
+    if (trailingInterceptor != null) {
+      interceptors.add(trailingInterceptor);
+    }
+  }
+}
 
 bool _isSuccessfulReadStatus(int? statusCode) =>
     statusCode == 200 || statusCode == 206;
@@ -1138,9 +1286,10 @@ extension on _WdDio {
       final String text => utf8.encode(text),
       final List<int> bytes => bytes,
       _ => throw WebdavException(
-          message: 'Digest qop=auth-int needs the request body in memory; '
-              'streamed bodies cannot be hashed',
-        ),
+        message:
+            'Digest qop=auth-int needs the request body in memory; '
+            'streamed bodies cannot be hashed',
+      ),
     };
   }
 

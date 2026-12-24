@@ -5,9 +5,6 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:webdav_client_plus/src/adapter/adapter_stub.dart'
-    if (dart.library.io) 'package:webdav_client_plus/src/adapter/adapter_mobile.dart'
-    if (dart.library.js) 'package:webdav_client_plus/src/adapter/adapter_web.dart';
 import 'package:webdav_client_plus/src/auth.dart';
 import 'package:webdav_client_plus/src/enums.dart';
 import 'package:webdav_client_plus/src/internal/auth_challenge.dart';
@@ -47,8 +44,24 @@ class WebdavClient {
   /// WebDAV url
   final String url;
 
+  final Dio? _customDio;
+
   /// Wrapped http client
-  late final _client = _WdDio(client: this);
+  late final _client = _WdDio(client: this, dio: _customDio);
+
+  /// The underlying [Dio] instance used for HTTP transport.
+  ///
+  /// Callers may attach interceptors, configure [Dio.httpClientAdapter], or
+  /// supply a custom instance via the constructor `dio` parameter. Requests
+  /// always address [url] directly and do not inherit [BaseOptions.baseUrl] or
+  /// [BaseOptions.queryParameters] from [dio].
+  ///
+  /// Note: custom interceptors run *after* WebDAV strips sensitive headers on
+  /// cross-origin redirects, and are invoked on every redirect hop and 401
+  /// Digest authentication retry. If a custom interceptor unconditionally
+  /// injects `Authorization` or other credentials, it must check the target
+  /// origin/host itself.
+  Dio get dio => _client.dio;
 
   /// Auth Mode (noAuth/basic/digest/bearer)
   Auth auth;
@@ -63,7 +76,9 @@ class WebdavClient {
     required this.url,
     this.auth = const NoAuth(),
     WebdavOptions options = const WebdavOptions(),
-  }) : _options = options;
+    Dio? dio,
+  }) : _options = options,
+       _customDio = dio;
 
   /// Create a client with basic auth
   WebdavClient.basicAuth({
@@ -71,50 +86,62 @@ class WebdavClient {
     required String user,
     required String pwd,
     WebdavOptions options = const WebdavOptions(),
-  })  : auth = BasicAuth(user: user, pwd: pwd),
-        _options = options;
+    Dio? dio,
+  }) : auth = BasicAuth(user: user, pwd: pwd),
+       _options = options,
+       _customDio = dio;
 
   /// Create a client with bearer token
   WebdavClient.bearerToken({
     required this.url,
     required String token,
     WebdavOptions options = const WebdavOptions(),
-  })  : auth = BearerAuth(token: token),
-        _options = options;
+    Dio? dio,
+  }) : auth = BearerAuth(token: token),
+       _options = options,
+       _customDio = dio;
 
   /// Create a client with no authentication
   WebdavClient.noAuth({
     required this.url,
     WebdavOptions options = const WebdavOptions(),
-  })  : auth = const NoAuth(),
-        _options = options;
+    Dio? dio,
+  }) : auth = const NoAuth(),
+       _options = options,
+       _customDio = dio;
 
   // methods--------------------------------
 
-  /// Set the public request headers
+  /// Set the public request headers for this WebDAV client.
+  ///
+  /// Stored in [webdavOptions] and merged per request without mutating [dio].
   void setHeaders(Map<String, dynamic> headers) {
-    _options = _options.copyWith(headers: headers);
-    _client.options.headers = headers;
+    _options = _options.copyWith(headers: Map<String, dynamic>.of(headers));
   }
 
   /// Set the connection server timeout time in milliseconds.
+  ///
+  /// Stored in [webdavOptions] and applied per request without mutating [dio].
   void setConnectTimeout(int timeout) {
-    _options =
-        _options.copyWith(connectTimeout: Duration(milliseconds: timeout));
-    _client.options.connectTimeout = _options.connectTimeout;
+    _options = _options.copyWith(
+      connectTimeout: Duration(milliseconds: timeout),
+    );
   }
 
   /// Set send data timeout time in milliseconds.
+  ///
+  /// Stored in [webdavOptions] and applied per request without mutating [dio].
   void setSendTimeout(int timeout) {
     _options = _options.copyWith(sendTimeout: Duration(milliseconds: timeout));
-    _client.options.sendTimeout = _options.sendTimeout;
   }
 
   /// Set transfer data time in milliseconds.
+  ///
+  /// Stored in [webdavOptions] and applied per request without mutating [dio].
   void setReceiveTimeout(int timeout) {
-    _options =
-        _options.copyWith(receiveTimeout: Duration(milliseconds: timeout));
-    _client.options.receiveTimeout = _options.receiveTimeout;
+    _options = _options.copyWith(
+      receiveTimeout: Duration(milliseconds: timeout),
+    );
   }
 
   /// Test whether the service can connect
@@ -142,11 +169,7 @@ class WebdavClient {
     Map<String, dynamic>? headers,
     CancelToken? cancelToken,
   }) {
-    return _client.wdHead(
-      path,
-      headers: headers,
-      cancelToken: cancelToken,
-    );
+    return _client.wdHead(path, headers: headers, cancelToken: cancelToken);
   }
 
   /// Resolve a path or URL [target] to the request URL, following
@@ -160,10 +183,10 @@ class WebdavClient {
   String _hrefTarget(String href, {String? requestPath}) =>
       switch (_options.pathMode) {
         PathMode.baseRelative => hrefToTarget(
-            url,
-            href,
-            requestUrl: requestPath == null ? null : absoluteUrl(requestPath),
-          ),
+          url,
+          href,
+          requestUrl: requestPath == null ? null : absoluteUrl(requestPath),
+        ),
         PathMode.legacy => href,
       };
 
@@ -191,14 +214,12 @@ class WebdavClient {
       final requestUrl = absoluteUrl(requestPath);
       final selfKey = legacyHrefKey(
         requestUrl,
-        treatAsCollection: requestPath.trim().isEmpty ||
-            requestPath.trim().endsWith('/'),
+        treatAsCollection:
+            requestPath.trim().isEmpty || requestPath.trim().endsWith('/'),
       );
       return WebdavFile.parseFiles(body, (href) {
-        final isSelf = legacyHrefKey(
-              href,
-              treatAsCollection: selfKey.endsWith('/'),
-            ) ==
+        final isSelf =
+            legacyHrefKey(href, treatAsCollection: selfKey.endsWith('/')) ==
             selfKey;
         return skipSelf && isSelf ? null : decodeHref(href.trim());
       });
@@ -238,9 +259,9 @@ class WebdavClient {
 
   /// The href to embed in a request body for the path or URL [target].
   String _bodyHref(String target) => switch (_options.pathMode) {
-        PathMode.baseRelative => absoluteUrl(target),
-        PathMode.legacy => target,
-      };
+    PathMode.baseRelative => absoluteUrl(target),
+    PathMode.legacy => target,
+  };
 
   /// Discover DAV capabilities advertised by the server via the `DAV` header.
   ///
@@ -341,11 +362,14 @@ class WebdavClient {
   }) {
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:bind', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      xmlBuilder.element('d:segment', nest: segment);
-      xmlBuilder.element('d:href', nest: _bodyHref(href));
-    });
+    xmlBuilder.element(
+      'd:bind',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        xmlBuilder.element('d:segment', nest: segment);
+        xmlBuilder.element('d:href', nest: _bodyHref(href));
+      },
+    );
     return _xmlExtensionRequest(
       'BIND',
       collectionPath,
@@ -364,10 +388,13 @@ class WebdavClient {
   }) {
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:unbind', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      xmlBuilder.element('d:segment', nest: segment);
-    });
+    xmlBuilder.element(
+      'd:unbind',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        xmlBuilder.element('d:segment', nest: segment);
+      },
+    );
     return _xmlExtensionRequest(
       'UNBIND',
       collectionPath,
@@ -388,11 +415,14 @@ class WebdavClient {
   }) {
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:rebind', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      xmlBuilder.element('d:segment', nest: segment);
-      xmlBuilder.element('d:href', nest: _bodyHref(href));
-    });
+    xmlBuilder.element(
+      'd:rebind',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        xmlBuilder.element('d:segment', nest: segment);
+        xmlBuilder.element('d:href', nest: _bodyHref(href));
+      },
+    );
     final requestHeaders = <String, dynamic>{
       'Overwrite': overwrite ? 'T' : 'F',
       ...?headers,
@@ -468,30 +498,41 @@ class WebdavClient {
     }
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:sync-collection', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      xmlBuilder.element('d:sync-token', nest: syncToken ?? '');
-      final syncLevel = depth == PropsDepth.infinity ? 'infinite' : depth.value;
-      xmlBuilder.element('d:sync-level', nest: syncLevel);
-      if (limit != null) {
-        xmlBuilder.element('d:limit', nest: () {
-          xmlBuilder.element('d:nresults', nest: limit.toString());
-        });
-      }
-      final resolution = resolvePropertyNames(
-        properties,
-        namespaceMap: namespaces,
-      );
-      resolution.namespaces.forEach((prefix, uri) {
-        if (prefix == 'd') return;
-        xmlBuilder.namespaceUri(prefix, uri);
-      });
-      xmlBuilder.element('d:prop', nest: () {
-        for (final prop in resolution.properties) {
-          xmlBuilder.element(prop.qualifiedName);
+    xmlBuilder.element(
+      'd:sync-collection',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        xmlBuilder.element('d:sync-token', nest: syncToken ?? '');
+        final syncLevel = depth == PropsDepth.infinity
+            ? 'infinite'
+            : depth.value;
+        xmlBuilder.element('d:sync-level', nest: syncLevel);
+        if (limit != null) {
+          xmlBuilder.element(
+            'd:limit',
+            nest: () {
+              xmlBuilder.element('d:nresults', nest: limit.toString());
+            },
+          );
         }
-      });
-    });
+        final resolution = resolvePropertyNames(
+          properties,
+          namespaceMap: namespaces,
+        );
+        resolution.namespaces.forEach((prefix, uri) {
+          if (prefix == 'd') return;
+          xmlBuilder.namespaceUri(prefix, uri);
+        });
+        xmlBuilder.element(
+          'd:prop',
+          nest: () {
+            for (final prop in resolution.properties) {
+              xmlBuilder.element(prop.qualifiedName);
+            }
+          },
+        );
+      },
+    );
 
     return report(
       path,
@@ -520,14 +561,17 @@ class WebdavClient {
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
     // RFC 5323 §2.3: the grammar sits inside a DAV:searchrequest root.
-    xmlBuilder.element('d:searchrequest', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      namespaces.forEach((prefix, uri) {
-        if (prefix == 'd') return;
-        xmlBuilder.namespaceUri(prefix, uri);
-      });
-      xmlBuilder.element('d:basicsearch', nest: () => xmlBuilder.xml(query));
-    });
+    xmlBuilder.element(
+      'd:searchrequest',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        namespaces.forEach((prefix, uri) {
+          if (prefix == 'd') return;
+          xmlBuilder.namespaceUri(prefix, uri);
+        });
+        xmlBuilder.element('d:basicsearch', nest: () => xmlBuilder.xml(query));
+      },
+    );
     return search(
       path,
       xmlBuilder.buildDocument().toString(),
@@ -553,9 +597,9 @@ class WebdavClient {
     if (resourceType == null) {
       return const <String>[];
     }
-    return resourceType.childElements.map(_formatPropertyName).toList(
-          growable: false,
-        );
+    return resourceType.childElements
+        .map(_formatPropertyName)
+        .toList(growable: false);
   }
 
   /// Discover supported REPORT names on [path] (RFC 3253 §3.1.5).
@@ -683,22 +727,30 @@ class WebdavClient {
     Map<String, dynamic>? headers,
     CancelToken? cancelToken,
   }) {
-    final resolution =
-        resolvePropertyNames(properties, namespaceMap: namespaces);
+    final resolution = resolvePropertyNames(
+      properties,
+      namespaceMap: namespaces,
+    );
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:$reportName', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      resolution.namespaces.forEach((prefix, uri) {
-        if (prefix == 'd') return;
-        xmlBuilder.namespaceUri(prefix, uri);
-      });
-      xmlBuilder.element('d:prop', nest: () {
-        for (final prop in resolution.properties) {
-          xmlBuilder.element(prop.qualifiedName);
-        }
-      });
-    });
+    xmlBuilder.element(
+      'd:$reportName',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        resolution.namespaces.forEach((prefix, uri) {
+          if (prefix == 'd') return;
+          xmlBuilder.namespaceUri(prefix, uri);
+        });
+        xmlBuilder.element(
+          'd:prop',
+          nest: () {
+            for (final prop in resolution.properties) {
+              xmlBuilder.element(prop.qualifiedName);
+            }
+          },
+        );
+      },
+    );
 
     return report(
       path,
@@ -721,12 +773,18 @@ class WebdavClient {
     }
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:label', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      xmlBuilder.element('d:$action', nest: () {
-        xmlBuilder.element('d:label-name', nest: labelName);
-      });
-    });
+    xmlBuilder.element(
+      'd:label',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        xmlBuilder.element(
+          'd:$action',
+          nest: () {
+            xmlBuilder.element('d:label-name', nest: labelName);
+          },
+        );
+      },
+    );
     return _xmlExtensionRequest(
       'LABEL',
       path,
@@ -782,12 +840,18 @@ class WebdavClient {
 
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:mkworkspace', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      xmlBuilder.element('d:source', nest: () {
-        xmlBuilder.element('d:href', nest: _bodyHref(sourceHref));
-      });
-    });
+    xmlBuilder.element(
+      'd:mkworkspace',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        xmlBuilder.element(
+          'd:source',
+          nest: () {
+            xmlBuilder.element('d:href', nest: _bodyHref(sourceHref));
+          },
+        );
+      },
+    );
     return _xmlExtensionRequest(
       'MKWORKSPACE',
       path,
@@ -808,18 +872,24 @@ class WebdavClient {
   }) {
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:merge', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      xmlBuilder.element('d:source', nest: () {
-        xmlBuilder.element('d:href', nest: _bodyHref(sourceHref));
-      });
-      if (noAutoMerge) {
-        xmlBuilder.element('d:no-auto-merge');
-      }
-      if (noCheckout) {
-        xmlBuilder.element('d:no-checkout');
-      }
-    });
+    xmlBuilder.element(
+      'd:merge',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        xmlBuilder.element(
+          'd:source',
+          nest: () {
+            xmlBuilder.element('d:href', nest: _bodyHref(sourceHref));
+          },
+        );
+        if (noAutoMerge) {
+          xmlBuilder.element('d:no-auto-merge');
+        }
+        if (noCheckout) {
+          xmlBuilder.element('d:no-checkout');
+        }
+      },
+    );
     return _xmlExtensionRequest(
       'MERGE',
       path,
@@ -840,28 +910,34 @@ class WebdavClient {
   }) {
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:expand-property', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      void writeProperty(ExpandProperty property) {
-        final resolved = resolvePropertyNames(
-          [property.name],
-          namespaceMap: namespaces,
-        ).properties.single;
-        final attributes = <String, String>{'name': resolved.localName};
-        if (resolved.namespaceUri != 'DAV:') {
-          attributes['namespace'] = resolved.namespaceUri;
-        }
-        xmlBuilder.element('d:property', attributes: attributes, nest: () {
-          for (final child in property.children) {
-            writeProperty(child);
+    xmlBuilder.element(
+      'd:expand-property',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        void writeProperty(ExpandProperty property) {
+          final resolved = resolvePropertyNames([
+            property.name,
+          ], namespaceMap: namespaces).properties.single;
+          final attributes = <String, String>{'name': resolved.localName};
+          if (resolved.namespaceUri != 'DAV:') {
+            attributes['namespace'] = resolved.namespaceUri;
           }
-        });
-      }
+          xmlBuilder.element(
+            'd:property',
+            attributes: attributes,
+            nest: () {
+              for (final child in property.children) {
+                writeProperty(child);
+              }
+            },
+          );
+        }
 
-      for (final property in properties) {
-        writeProperty(property);
-      }
-    });
+        for (final property in properties) {
+          writeProperty(property);
+        }
+      },
+    );
 
     return report(
       path,
@@ -937,28 +1013,40 @@ class WebdavClient {
 
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:principal-match', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      namespaceDeclarations.forEach((prefix, uri) {
-        if (prefix == 'd') return;
-        xmlBuilder.namespaceUri(prefix, uri);
-      });
-      if (self) {
-        xmlBuilder.element('d:self');
-      }
-      if (matchProperty != null) {
-        xmlBuilder.element('d:principal-property', nest: () {
-          xmlBuilder.element('d:prop', nest: () {
-            xmlBuilder.element(matchProperty.qualifiedName);
-          });
+    xmlBuilder.element(
+      'd:principal-match',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        namespaceDeclarations.forEach((prefix, uri) {
+          if (prefix == 'd') return;
+          xmlBuilder.namespaceUri(prefix, uri);
         });
-      }
-      xmlBuilder.element('d:prop', nest: () {
-        for (final prop in returnProperties.properties) {
-          xmlBuilder.element(prop.qualifiedName);
+        if (self) {
+          xmlBuilder.element('d:self');
         }
-      });
-    });
+        if (matchProperty != null) {
+          xmlBuilder.element(
+            'd:principal-property',
+            nest: () {
+              xmlBuilder.element(
+                'd:prop',
+                nest: () {
+                  xmlBuilder.element(matchProperty.qualifiedName);
+                },
+              );
+            },
+          );
+        }
+        xmlBuilder.element(
+          'd:prop',
+          nest: () {
+            for (final prop in returnProperties.properties) {
+              xmlBuilder.element(prop.qualifiedName);
+            }
+          },
+        );
+      },
+    );
 
     return report(
       path,
@@ -978,10 +1066,9 @@ class WebdavClient {
     Map<String, dynamic>? headers,
     CancelToken? cancelToken,
   }) {
-    final searchProperty = resolvePropertyNames(
-      [property],
-      namespaceMap: namespaces,
-    );
+    final searchProperty = resolvePropertyNames([
+      property,
+    ], namespaceMap: namespaces);
     final searchPropertyName = searchProperty.properties.single;
     final returnProperties = resolvePropertyNames(
       properties,
@@ -994,24 +1081,36 @@ class WebdavClient {
 
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:principal-property-search', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-      namespaceDeclarations.forEach((prefix, uri) {
-        if (prefix == 'd') return;
-        xmlBuilder.namespaceUri(prefix, uri);
-      });
-      xmlBuilder.element('d:property-search', nest: () {
-        xmlBuilder.element('d:prop', nest: () {
-          xmlBuilder.element(searchPropertyName.qualifiedName);
+    xmlBuilder.element(
+      'd:principal-property-search',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+        namespaceDeclarations.forEach((prefix, uri) {
+          if (prefix == 'd') return;
+          xmlBuilder.namespaceUri(prefix, uri);
         });
-        xmlBuilder.element('d:match', nest: match);
-      });
-      xmlBuilder.element('d:prop', nest: () {
-        for (final prop in returnProperties.properties) {
-          xmlBuilder.element(prop.qualifiedName);
-        }
-      });
-    });
+        xmlBuilder.element(
+          'd:property-search',
+          nest: () {
+            xmlBuilder.element(
+              'd:prop',
+              nest: () {
+                xmlBuilder.element(searchPropertyName.qualifiedName);
+              },
+            );
+            xmlBuilder.element('d:match', nest: match);
+          },
+        );
+        xmlBuilder.element(
+          'd:prop',
+          nest: () {
+            for (final prop in returnProperties.properties) {
+              xmlBuilder.element(prop.qualifiedName);
+            }
+          },
+        );
+      },
+    );
 
     return report(
       path,
@@ -1029,9 +1128,12 @@ class WebdavClient {
   }) {
     final xmlBuilder = XmlBuilder();
     xmlBuilder.processing('xml', 'version="1.0" encoding="utf-8"');
-    xmlBuilder.element('d:principal-search-property-set', nest: () {
-      xmlBuilder.namespaceUri('d', 'DAV:');
-    });
+    xmlBuilder.element(
+      'd:principal-search-property-set',
+      nest: () {
+        xmlBuilder.namespaceUri('d', 'DAV:');
+      },
+    );
     return report(
       path,
       xmlBuilder.buildDocument().toString(),
@@ -1157,19 +1259,13 @@ class WebdavClient {
       cancelToken: cancelToken,
     );
     if (file == null) {
-      throw WebdavException(
-        message: 'Quota not found',
-        statusCode: 404,
-      );
+      throw WebdavException(message: 'Quota not found', statusCode: 404);
     }
 
     final quotaAvailable = file.quotaAvailableBytes;
     final quotaUsed = file.quotaUsedBytes;
     if (quotaAvailable == null || quotaUsed == null) {
-      throw WebdavException(
-        message: 'Quota not found',
-        statusCode: 404,
-      );
+      throw WebdavException(message: 'Quota not found', statusCode: 404);
     }
 
     return (quotaUsed, quotaAvailable);
@@ -1195,10 +1291,7 @@ class WebdavClient {
     }
 
     if (quotaAvailable < 0) {
-      return (
-        double.nan,
-        '${formatSize(quotaUsed)}/unlimited',
-      );
+      return (double.nan, '${formatSize(quotaUsed)}/unlimited');
     }
 
     final total = quotaUsed + quotaAvailable;
@@ -1207,9 +1300,6 @@ class WebdavClient {
     }
 
     final percent = quotaUsed / total;
-    return (
-      percent,
-      '${formatSize(quotaUsed)}/${formatSize(total)}',
-    );
+    return (percent, '${formatSize(quotaUsed)}/${formatSize(total)}');
   }
 }

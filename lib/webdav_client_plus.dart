@@ -8,6 +8,7 @@ library;
 export 'package:dio/dio.dart'
     show
         CancelToken,
+        Dio,
         DioException,
         DioExceptionType,
         Options,
